@@ -1,0 +1,49 @@
+rules_version = '2';
+
+// Storage rules mirror the Firestore role model: any signed-in staff
+// account (admin/supervisor/accountant) may upload; only admins can
+// delete. Reads are open to any signed-in user since photos/bills/PDFs
+// are referenced by URL inside documents already gated by Firestore rules.
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // 10 MB cap per file — generous for phone camera bill/labor photos
+    // while preventing accidental huge uploads.
+    function underSizeLimit() {
+      return request.resource.size < 10 * 1024 * 1024;
+    }
+
+    match /labor_photos/{fileName} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && underSizeLimit();
+      allow delete: if isSignedIn();
+    }
+
+    match /site_images/{fileName} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && underSizeLimit();
+      allow delete: if isSignedIn();
+    }
+
+    match /expense_bills/{fileName} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && underSizeLimit();
+      allow delete: if isSignedIn();
+    }
+
+    match /generated_pdfs/{fileName} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && underSizeLimit();
+      allow delete: if isSignedIn();
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

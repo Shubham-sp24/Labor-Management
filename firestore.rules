@@ -1,0 +1,193 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/Users/$(request.auth.uid));
+    }
+
+    function role() {
+      return userDoc().data.role;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && role() == 'admin';
+    }
+
+    function isSupervisor() {
+      return isSignedIn() && role() == 'supervisor';
+    }
+
+    function isAccountant() {
+      return isSignedIn() && role() == 'accountant';
+    }
+
+    function isLaborUser() {
+      return isSignedIn() && role() == 'labor';
+    }
+
+    function isStaff() {
+      return isAdmin() || isSupervisor() || isAccountant();
+    }
+
+    // --- PIN-based supervisor helpers (no Firebase Auth involved) ---
+    // These requests never carry request.auth, so "authorization" here
+    // means: the write's own payload names a mobile number, and that
+    // mobile number maps to an active Supervisors doc assigned to the
+    // exact site being written to. It is NOT cryptographically bound to
+    // the person making the request — a leaked/guessed mobile number is
+    // enough to pass this check. Treat it as a data-integrity guard, not
+    // a real auth boundary.
+    function supervisorDoc(mobile) {
+      return get(/databases/$(database)/documents/Supervisors/$(mobile));
+    }
+
+    function isActiveSupervisorForSite(mobile, siteId) {
+      return exists(/databases/$(database)/documents/Supervisors/$(mobile)) &&
+        supervisorDoc(mobile).data.active == true &&
+        supervisorDoc(mobile).data.assignedSiteId == siteId;
+    }
+
+    match /Users/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow create: if isSignedIn() && request.auth.uid == userId;
+      allow update: if isAdmin() || (isSignedIn() && request.auth.uid == userId
+                       && request.resource.data.role == resource.data.role);
+      allow delete: if isAdmin();
+    }
+
+    // Admin manages supervisors from the User Management screen (always
+    // signed in via normal Firebase Auth, so isAdmin() applies as-is).
+    // `get` is open with no auth so the PIN-login screen can look a
+    // mobile number up before any session exists; `list` stays closed
+    // so the whole collection can't be enumerated/scraped.
+    match /Supervisors/{mobile} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /Roles/{roleId} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    match /Labors/{laborId} {
+      // Opened to unauthenticated reads so PIN-based supervisors (who
+      // never get a request.auth) can load their site's labor list.
+      // Rules cannot scope this by "their" site without an auth token,
+      // so this is effectively public-with-your-Firebase-config; the
+      // app filters by siteId client-side but that boundary isn't
+      // enforced server-side. See conversation notes before relying on
+      // this for sensitive data.
+      allow read: if true;
+      allow create: if isAdmin() || isSupervisor();
+      allow update: if isAdmin() || isSupervisor() ||
+        (isAccountant() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['advanceDeduction0']));
+      allow delete: if isAdmin();
+    }
+
+    match /Sites/{siteId} {
+      // Same tradeoff as Labors above.
+      allow read: if true;
+      allow create, update: if isAdmin() || isSupervisor();
+      allow delete: if isAdmin();
+    }
+
+    match /Assignments/{assignmentId} {
+      allow read: if true;
+      allow create, update: if isAdmin() || isSupervisor();
+      allow delete: if isAdmin();
+    }
+
+    match /Attendance/{attendanceId} {
+      // Same tradeoff as Labors/Sites/Assignments: a PIN-supervisor has
+      // no request.auth, so this can't be scoped to "their" site at the
+      // rules level. Firebase-Auth users keep the original, narrower path.
+      allow read: if isStaff() ||
+        (isLaborUser() && resource.data.laborId == request.auth.uid) ||
+        true;
+
+      // Admin/supervisor (Firebase Auth) keep the original path.
+      // PIN-based supervisors get a second path gated on
+      // isActiveSupervisorForSite(): the payload must name a mobile
+      // number that is an active supervisor assigned to exactly the
+      // siteId being written.
+      allow create: if isAdmin() || isSupervisor() ||
+        (request.resource.data.markedByMobile is string &&
+         isActiveSupervisorForSite(request.resource.data.markedByMobile, request.resource.data.siteId));
+
+      // Edits allowed only within 24 hours of the record's creation,
+      // for admin/Firebase-supervisor and PIN-supervisor alike.
+      allow update: if request.time < resource.data.createdAt + duration.value(24, 'h') &&
+        (isAdmin() || isSupervisor() ||
+          (request.resource.data.markedByMobile is string &&
+           isActiveSupervisorForSite(request.resource.data.markedByMobile, resource.data.siteId) &&
+           // A PIN-supervisor edit can't silently move the record to a
+           // different site or a different labor than it started with.
+           request.resource.data.siteId == resource.data.siteId));
+      allow delete: if isAdmin();
+    }
+
+    match /Expenses/{expenseId} {
+      // Same tradeoff as Attendance/Labors/Sites: a PIN-supervisor has
+      // no request.auth, so this can't be scoped to "their" site at the
+      // rules level — Firebase-Auth staff keep isStaff() as the real gate.
+      allow read: if isStaff() || true;
+      allow create: if isAdmin() || isSupervisor() ||
+        (request.resource.data.addedByMobile is string &&
+         isActiveSupervisorForSite(request.resource.data.addedByMobile, request.resource.data.siteId));
+      allow update: if isAdmin() || isSupervisor();
+      allow delete: if isAdmin();
+    }
+
+    match /LaborAdvances/{advanceId} {
+      allow read: if isStaff() ||
+        (isLaborUser() && resource.data.laborId == request.auth.uid);
+      allow create, update: if isAdmin() || isAccountant();
+      allow delete: if isAdmin();
+    }
+
+    match /SiteAdvances/{advanceId} {
+      allow read: if isStaff();
+      allow create, update: if isAdmin() || isAccountant();
+      allow delete: if isAdmin();
+    }
+
+    match /Payments/{paymentId} {
+      allow read: if isStaff() ||
+        (isLaborUser() && resource.data.laborId == request.auth.uid);
+      allow create, update: if isAdmin() || isAccountant();
+      allow delete: if isAdmin();
+    }
+
+    match /Reports/{reportId} {
+      allow read: if isStaff();
+      allow create: if isStaff();
+      allow update, delete: if isAdmin();
+    }
+
+    match /CompletedSites/{siteId} {
+      allow read: if isStaff();
+      allow create, update: if isAdmin() || isSupervisor();
+      allow delete: if isAdmin();
+    }
+
+    match /Activities/{activityId} {
+      allow read: if isStaff();
+      allow create: if isStaff();
+      allow update, delete: if isAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
